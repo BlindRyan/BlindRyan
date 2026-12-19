@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <vector>
 
 namespace aab {
@@ -38,8 +39,12 @@ private:
     int px(int logical) const;
     Mode selectedMode() const;
     void updateModeVisibility();
-    void refreshLists(bool announceCount);
-    void selectCurrentTarget();
+    // Starts listing programs and devices on a background thread and returns at
+    // once. finishRefresh() fills the lists when the results arrive, so the
+    // host's window never waits, however long Windows takes to answer.
+    void refreshLists(bool announceCount, bool followTarget);
+    void finishRefresh();
+    void fillLists(const std::wstring& selectExe, const std::wstring& selectDevice);
     void useSelected();
     void stopRouting();
     void announceLevel();
@@ -62,6 +67,8 @@ private:
 
     std::vector<ProgramInfo> programs_;
     std::vector<DeviceInfo> devices_;
+    struct Refresh;
+    std::shared_ptr<Refresh> refresh_; // the listing in progress, if any
     uint32_t seenStatusVersion_ = 0;
     uint32_t seenTargetVersion_ = 0;
     float peakHistory_[6] = {}; // 6 x 500 ms = the last 3 seconds

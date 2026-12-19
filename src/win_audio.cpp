@@ -9,7 +9,6 @@
 #include <iterator>
 #include <map>
 #include <set>
-#include <thread>
 
 #if __has_include(<audioclientactivationparams.h>)
 #include <audioclientactivationparams.h>
@@ -193,13 +192,22 @@ std::set<DWORD> audioSessionPids()
     return pids;
 }
 
+// Must not send a message to any window: that waits for the window's thread,
+// and a busy window, above all the host's own, could hang the caller. So this
+// skips this process, which is never listed anyway, and reads titles with
+// InternalGetWindowText, which unlike GetWindowText never sends messages.
 BOOL CALLBACK collectWindowPid(HWND hwnd, LPARAM param)
 {
-    if (!IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER) || GetWindowTextLengthW(hwnd) == 0
-        || (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW))
-        return TRUE;
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0 || pid == GetCurrentProcessId())
+        return TRUE;
+    if (!IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER)
+        || (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW))
+        return TRUE;
+    wchar_t title[2] = {};
+    if (InternalGetWindowText(hwnd, title, int(std::size(title))) == 0)
+        return TRUE;
     reinterpret_cast<std::set<DWORD>*>(param)->insert(pid);
     return TRUE;
 }
@@ -243,17 +251,6 @@ private:
 };
 
 } // namespace
-
-void runInMta(const std::function<void()>& fn)
-{
-    std::thread worker([&] {
-        HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        fn();
-        if (SUCCEEDED(hr))
-            CoUninitialize();
-    });
-    worker.join();
-}
 
 std::vector<ProgramInfo> listPrograms(bool includeWindowed)
 {

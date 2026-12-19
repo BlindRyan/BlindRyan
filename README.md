@@ -9,7 +9,7 @@ REAPER keeps using your audio interface (for example a MOTU M2) through ASIO the
 
 The window uses only standard Windows controls, so NVDA and JAWS read it without scripts. Status changes are spoken automatically. It works with OSARA.
 
-Status: early version (0.3.0). In REAPER, both jobs have been tested and work: recording a program (Chrome), including the smoother clock-drift correction added in 0.3.0, and sending a track to an output device. Not tested yet: the VST3 version in other DAWs. Please report what works and what does not.
+Status: early version (0.3.2). In REAPER, both jobs have been tested and work: recording a program (Chrome), including the smoother clock-drift correction added in 0.3.0, and sending a track to an output device. Not tested yet: the VST3 version in other DAWs. Please report what works and what does not.
 
 ## Requirements
 
@@ -48,7 +48,7 @@ When you add the plugin, or open it from the track's FX chain, press Tab to move
 5. **Stop** (button): stops capturing or sending.
 6. **Refresh lists** (button): re-reads the programs and devices and says how many it found.
 7. **Announce level** (button): says the loudest level over the last 3 seconds, such as "Captured audio peak over the last 3 seconds: -14.2 dB", or says it is silent. Use it to check that sound is really arriving.
-8. **Status** (read-only text): the latest message. Messages are also spoken as they happen, such as "Capturing Google Chrome (chrome.exe)." or "Discord closed. Waiting for it to start again."
+8. **Status** (read-only text): the latest message. Its label includes the plugin's version number. Messages are also spoken as they happen, such as "Capturing Google Chrome (chrome.exe)." or "Discord closed. Waiting for it to start again."
 
 The plugin also has one parameter, **Gain**, from -60 to +12 dB. It adjusts the captured sound in capture mode, and the sent sound in send mode. You can reach it with OSARA's View FX parameters command, or automate it like any other parameter.
 
@@ -95,6 +95,7 @@ The track's sound still passes through REAPER normally. The plugin only sends a 
 
 ## Troubleshooting messages
 
+- **REAPER says "not responding" when you check Show all programs.** This was a bug in version 0.3.0 and earlier. Update to 0.3.2 or later. If it still happens, an old copy is probably still installed: look for `RhinoAudioRouter.vst3` in `C:\Program Files\Common Files\VST3` as well as the CLAP, and replace or remove it. The label of the Status box says which version is open.
 - **"Waiting for ... to start."** The program is not running. Capture starts when it does.
 - **"Could not capture ...: this version of Windows does not support per-program capture."** Update Windows to one of the versions listed under Requirements.
 - **"Not running yet."** or **"Stopped. REAPER has paused audio for this plugin."** REAPER's audio engine is off, or the FX is bypassed or offline.

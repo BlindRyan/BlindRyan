@@ -7,7 +7,6 @@
 
 #include <audioclient.h>
 
-#include <functional>
 #include <string>
 #include <vector>
 
@@ -24,11 +23,6 @@ struct DeviceInfo {
     std::wstring id;    // endpoint ID string; what we save in the project
     std::wstring name;  // e.g. "CABLE Input (VB-Audio Virtual Cable)"
 };
-
-// Runs `fn` on a temporary thread initialised for COM (multithreaded
-// apartment) and waits for it. Lets the GUI thread use WASAPI without caring
-// how the host initialised COM on its own thread.
-void runInMta(const std::function<void()>& fn);
 
 // The calls below need COM initialised on the calling thread.
 

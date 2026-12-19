@@ -5,6 +5,7 @@
 #include <commctrl.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 
 namespace aab {
@@ -14,6 +15,8 @@ namespace {
 constexpr wchar_t kWindowClass[] = L"RhinoAudioRouterWindow";
 constexpr UINT_PTR kTimerId = 1;
 constexpr UINT kTimerMs = 500;
+constexpr UINT kRefreshDone = WM_APP + 1;
+constexpr DWORD kSlowRefreshMs = 3000;
 constexpr int kWidth = 504;  // logical pixels at 96 DPI
 constexpr int kHeight = 404;
 
@@ -50,6 +53,20 @@ bool isButton(int id)
 }
 
 } // namespace
+
+// Shared by the window and the background thread. Whichever finishes last frees
+// it, so closing the window never has to wait for the thread.
+struct Gui::Refresh {
+    HWND window = nullptr;
+    bool showAll = false;
+    bool announceCount = false;
+    bool followTarget = false;
+    bool saidSlow = false;
+    ULONGLONG started = 0;
+    std::atomic<bool> done { false };
+    std::vector<ProgramInfo> programs;
+    std::vector<DeviceInfo> devices;
+};
 
 Gui::Gui(Engine& engine, std::function<void()> onTargetChanged)
     : engine_(engine)
@@ -106,7 +123,7 @@ bool Gui::attach(HWND parent)
     if (!hwnd_)
         return false;
     createControls();
-    refreshLists(false);
+    refreshLists(false, true);
     seenTargetVersion_ = engine_.targetVersion();
     seenStatusVersion_ = engine_.statusVersion();
     SetWindowTextW(statusEdit_, engine_.status().c_str());
@@ -162,7 +179,9 @@ void Gui::createControls()
     make(L"BUTTON", L"&Refresh lists", BS_PUSHBUTTON | WS_TABSTOP, IdRefresh, m + 202, 272, 110, 28);
     make(L"BUTTON", L"Announce &level", BS_PUSHBUTTON | WS_TABSTOP, IdLevel, m + 318, 272, 130, 28);
 
-    make(L"STATIC", L"&Status:", SS_LEFT, 0, m, 312, w, 18);
+    // The version is in the label so a screen reader user can tell which copy
+    // of the plugin is open.
+    make(L"STATIC", L"&Status, version " AAB_VERSION L":", SS_LEFT, 0, m, 312, w, 18);
     statusEdit_ = make(L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP,
         IdStatus, m, 332, w, 60, WS_EX_CLIENTEDGE);
 
@@ -185,14 +204,92 @@ void Gui::updateModeVisibility()
     ShowWindow(deviceList_, capture ? SW_HIDE : SW_SHOW);
 }
 
-void Gui::refreshLists(bool announceCount)
+void Gui::refreshLists(bool announceCount, bool followTarget)
 {
-    const bool showAll = SendMessageW(showAllCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    runInMta([&] {
-        programs_ = listPrograms(showAll);
-        devices_ = listOutputDevices();
-    });
+    auto job = std::make_shared<Refresh>();
+    job->window = hwnd_;
+    job->showAll = SendMessageW(showAllCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    job->announceCount = announceCount;
+    job->followTarget = followTarget;
+    job->started = GetTickCount64();
+    if (refresh_) {
+        // This replaces an unfinished refresh; keep what that one had to do.
+        job->announceCount = job->announceCount || refresh_->announceCount;
+        job->followTarget = job->followTarget || refresh_->followTarget;
+    }
 
+    struct Start {
+        std::shared_ptr<Refresh> job;
+        HMODULE module;
+    };
+    auto* start = new Start { job, nullptr };
+    // Keep the plugin loaded until the thread has ended, even if the host
+    // removes the plugin in the meantime.
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&moduleHandle), &start->module);
+    HANDLE thread = CreateThread(nullptr, 0, [](void* param) -> DWORD {
+        auto* start = static_cast<Start*>(param);
+        const HMODULE module = start->module;
+        {
+            const std::shared_ptr<Refresh> job = std::move(start->job);
+            delete start;
+            const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            job->programs = listPrograms(job->showAll);
+            job->devices = listOutputDevices();
+            if (SUCCEEDED(hr))
+                CoUninitialize();
+            job->done = true;
+            PostMessageW(job->window, kRefreshDone, 0, 0);
+        }
+        if (module)
+            FreeLibraryAndExitThread(module, 0);
+        return 0;
+    }, start, 0, nullptr);
+    if (!thread) {
+        if (start->module)
+            FreeLibrary(start->module);
+        delete start;
+        say(L"Could not list programs and devices.");
+        return;
+    }
+    CloseHandle(thread);
+    refresh_ = job;
+}
+
+void Gui::finishRefresh()
+{
+    if (!refresh_ || !refresh_->done)
+        return; // from a refresh that a newer one replaced
+    const auto job = std::move(refresh_);
+    refresh_.reset();
+
+    // What to select afterwards: the saved target, or, when the user asked for
+    // the refresh, whatever they had selected.
+    const Target t = engine_.target();
+    std::wstring exe = t.program, device = t.deviceId;
+    if (job->followTarget) {
+        SendMessageW(modeCombo_, CB_SETCURSEL, WPARAM(t.mode), 0);
+        updateModeVisibility();
+    } else {
+        const LRESULT p = SendMessageW(programList_, LB_GETCURSEL, 0, 0);
+        if (p != LB_ERR && size_t(p) < programs_.size())
+            exe = programs_[size_t(p)].exe;
+        const LRESULT d = SendMessageW(deviceList_, LB_GETCURSEL, 0, 0);
+        if (d != LB_ERR && size_t(d) < devices_.size())
+            device = devices_[size_t(d)].id;
+    }
+
+    programs_ = std::move(job->programs);
+    devices_ = std::move(job->devices);
+    fillLists(exe, device);
+
+    if (job->announceCount) {
+        say(std::to_wstring(programs_.size()) + L" programs and " + std::to_wstring(devices_.size())
+            + L" output devices found.");
+    }
+}
+
+void Gui::fillLists(const std::wstring& selectExe, const std::wstring& selectDevice)
+{
     // Keep the saved program in the list even when it is not running, so the
     // current choice is always visible.
     const Target t = engine_.target();
@@ -209,42 +306,25 @@ void Gui::refreshLists(bool announceCount)
     }
 
     SendMessageW(programList_, LB_RESETCONTENT, 0, 0);
-    for (const auto& p : programs_) {
+    int programIndex = programs_.empty() ? -1 : 0;
+    for (size_t i = 0; i < programs_.size(); ++i) {
+        const auto& p = programs_[i];
         std::wstring text = p.label;
         if (p.pid == 0)
             text += L", not running";
         else if (!p.hasAudio)
             text += L", has not played sound";
         SendMessageW(programList_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
-    }
-    SendMessageW(deviceList_, LB_RESETCONTENT, 0, 0);
-    for (const auto& d : devices_)
-        SendMessageW(deviceList_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(d.name.c_str()));
-
-    selectCurrentTarget();
-
-    if (announceCount) {
-        say(std::to_wstring(programs_.size()) + L" programs and " + std::to_wstring(devices_.size())
-            + L" output devices found.");
-    }
-}
-
-void Gui::selectCurrentTarget()
-{
-    const Target t = engine_.target();
-    SendMessageW(modeCombo_, CB_SETCURSEL, WPARAM(t.mode), 0);
-    updateModeVisibility();
-
-    int programIndex = programs_.empty() ? -1 : 0;
-    for (size_t i = 0; i < programs_.size(); ++i) {
-        if (!t.program.empty() && sameExe(programs_[i].exe, t.program))
+        if (!selectExe.empty() && sameExe(p.exe, selectExe))
             programIndex = int(i);
     }
     SendMessageW(programList_, LB_SETCURSEL, WPARAM(programIndex), 0);
 
+    SendMessageW(deviceList_, LB_RESETCONTENT, 0, 0);
     int deviceIndex = devices_.empty() ? -1 : 0;
     for (size_t i = 0; i < devices_.size(); ++i) {
-        if (devices_[i].id == t.deviceId)
+        SendMessageW(deviceList_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(devices_[i].name.c_str()));
+        if (devices_[i].id == selectDevice)
             deviceIndex = int(i);
     }
     SendMessageW(deviceList_, LB_SETCURSEL, WPARAM(deviceIndex), 0);
@@ -317,10 +397,15 @@ void Gui::onTimer()
     peakHistory_[peakIndex_] = engine_.takePeak();
     peakIndex_ = (peakIndex_ + 1) % 6;
 
+    if (refresh_ && refresh_->announceCount && !refresh_->saidSlow
+        && GetTickCount64() - refresh_->started > kSlowRefreshMs) {
+        refresh_->saidSlow = true;
+        say(L"Still looking for programs.");
+    }
     if (engine_.targetVersion() != seenTargetVersion_) {
         // Changed from outside the window, e.g. a project was loaded.
         seenTargetVersion_ = engine_.targetVersion();
-        refreshLists(false);
+        refreshLists(false, true);
     }
     if (engine_.statusVersion() != seenStatusVersion_) {
         seenStatusVersion_ = engine_.statusVersion();
@@ -358,7 +443,7 @@ LRESULT CALLBACK Gui::windowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         case IdShowAll:
             if (HIWORD(wp) == BN_CLICKED)
-                gui->refreshLists(true);
+                gui->refreshLists(true, false);
             return 0;
         case IdUse:
             gui->useSelected();
@@ -367,13 +452,16 @@ LRESULT CALLBACK Gui::windowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             gui->stopRouting();
             return 0;
         case IdRefresh:
-            gui->refreshLists(true);
+            gui->refreshLists(true, false);
             return 0;
         case IdLevel:
             gui->announceLevel();
             return 0;
         }
         break;
+    case kRefreshDone:
+        gui->finishRefresh();
+        return 0;
     case WM_TIMER:
         if (wp == kTimerId)
             gui->onTimer();
